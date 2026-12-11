@@ -75,3 +75,5 @@ def reply(event):
     post_json("https://api.line.me/v2/bot/message/reply",
               {"Authorization": f"Bearer {token}"},
               {"replyToken": event["replyToken"], "messages": [{"type": "text", "text": text}]}, 5)
+    
+    fields = message.split(maxsplit=2)
