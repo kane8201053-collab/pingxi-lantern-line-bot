@@ -1,4 +1,4 @@
-"""LINE and Gemini helpers for a four-language connectivity test."""
+"""LINE replies, language detection, and Chinese-to-Japanese translation."""
 import base64
 import hashlib
 import hmac
@@ -37,31 +37,61 @@ def post_json(url, headers, payload, timeout):
         return json.load(response)
 
 
-def gemini_answer(message):
-    model = quote(os.getenv("GEMINI_MODEL", DEFAULT_MODEL), safe="")
+def generate_text(message, instruction, generation_config=None):
+    model = quote(os.getenv("GEMINI_MODEL") or DEFAULT_MODEL, safe="")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    labels = [f"{lang}_{intent}" for lang in REPLIES for intent in ("greet", "info")]
     payload = {
-        "systemInstruction": {"parts": [{"text": SYSTEM}]},
-        "contents": [{"role": "user", "parts": [{"text": message[:4000]}]}],
-        "generationConfig": {
-            "responseMimeType": "text/x.enum",
-            "responseSchema": {"type": "STRING", "enum": labels},
-        },
+        "systemInstruction": {"parts": [{"text": instruction}]},
+        "contents": [{"role": "user", "parts": [{"text": message}]}],
     }
-    result = post_json(url, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, payload, 8)
-    parts = result["candidates"][0]["content"]["parts"]
-    label = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if generation_config is not None:
+        payload["generationConfig"] = generation_config
+    result = post_json(url, {"x-goog-api-key": os.environ["GEMINI_API_KEY"]}, payload, 12)
+    candidate = result["candidates"][0]
+    if candidate.get("finishReason", "STOP") != "STOP":
+        raise ValueError("Incomplete Gemini response")
+    parts = candidate["content"]["parts"]
+    text = "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
+    if not text:
+        raise ValueError("Empty Gemini response")
+    return text
+
+
+def gemini_answer(message):
+    labels = [f"{lang}_{intent}" for lang in REPLIES for intent in ("greet", "info")]
+    config = {
+        "responseMimeType": "text/x.enum",
+        "responseSchema": {"type": "STRING", "enum": labels},
+    }
+    label = generate_text(message[:4000], SYSTEM, config)
     if label not in labels:
         raise ValueError("Unexpected Gemini classification")
     language, intent = label.split("_")
     return REPLIES[language][0 if intent == "greet" else 1]
 
 
+def translate_to_japanese(sentence):
+    instruction = (
+        "將使用者提供的文字翻成自然、禮貌的日文，只回傳譯文。"
+        "保留原意、地名、數字、時間、去回程方向和否定語氣。"
+        "原文是問題就翻成問句，原文是指示就翻譯該指示。不要回答問題或補充活動資訊。"
+    )
+    translation = generate_text(sentence, instruction)
+    # LINE measures its 5,000-character limit in UTF-16 code units.
+    if len(translation.encode("utf-16-le")) > 10000:
+        return "這段譯文超過 LINE 單則訊息長度，請將原文分段翻譯。"
+    return translation
+
+
 def answer(message):
     if message.strip().lower() == "/ping":
         return "pong 🏮 LINE 已連線"
+    fields = message.split(maxsplit=2)
     try:
+        if fields[:1] == ["/翻譯"]:
+            if len(fields) != 3 or fields[1] != "日文":
+                return "請輸入：/翻譯 日文 要翻譯的句子"
+            return translate_to_japanese(fields[2])
         return gemini_answer(message)
     except (HTTPError, URLError, OSError, KeyError, IndexError, TypeError, ValueError) as error:
         # Avoid recording keys or visitor messages. Keep a status for troubleshooting.
@@ -75,5 +105,4 @@ def reply(event):
     post_json("https://api.line.me/v2/bot/message/reply",
               {"Authorization": f"Bearer {token}"},
               {"replyToken": event["replyToken"], "messages": [{"type": "text", "text": text}]}, 5)
-    
     fields = message.split(maxsplit=2)
